@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.1 – Setup wizard and proxy scraper."""
+"""CloudChecker v3.3 – Setup wizard and proxy scraper."""
 
 from __future__ import annotations
 
@@ -11,25 +11,30 @@ import sys
 from pathlib import Path
 
 import aiohttp
+from rich.progress import BarColumn, Progress, TextColumn
 from rich.prompt import Confirm, IntPrompt, Prompt
 
 from config import (
     DATA_DIR,
+    DEFAULT_WEBHOOK_MESSAGE,
     MAX_CONCURRENCY,
     PROJECT_ROOT,
+    PROXY_CHECK_CONCURRENCY,
+    PROXY_CHECK_TIMEOUT,
     USERNAME_CHARS,
     AppSettings,
     Config,
     RunConfig,
-    ensure_dir,
+    clamp_int,
+    clean_usernames,
     ensure_file,
     is_valid_username,
     load_lines,
 )
+from proxy import clean_proxies, filter_working_proxies, is_valid_proxy
 from ui import (
     C,
     banner,
-    card,
     config_summary,
     console,
     fail,
@@ -37,7 +42,6 @@ from ui import (
     info_card,
     ok,
     progress_steps,
-    section,
     warn_card,
 )
 
@@ -61,15 +65,9 @@ def _resolve_input_path(raw: str) -> str:
         p = PROJECT_ROOT / p
     return str(p)
 
-# Regex: matches host:port with optional http:// and optional user:pass@
-#   "1.2.3.4:8080"                                 ✓
-#   "http://1.2.3.4:8080"                           ✓
-#   "user:pass@1.2.3.4:8080"                         ✓
-#   "http://user:pass@1.2.3.4:8080"                  ✓
-#   "domain.com:8080"                                ✓
-#   '"ip":"1.2.3.4"' (JSON cruft from geonode)       ✗
-_PROXY_RE = re.compile(
-    r"^(?:https?://)?(?:[^@\s]+@)?[a-zA-Z0-9](?:[a-zA-Z0-9\-.]*[a-zA-Z0-9])?:\d{1,5}$"
+# Discord webhook URL (discord.com / discordapp.com, optional subdomain)
+_WEBHOOK_RE = re.compile(
+    r"^https://(?:[a-z]+\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+(?:\?.*)?$"
 )
 
 
@@ -96,7 +94,7 @@ async def setup_wizard(config: Config, settings: AppSettings) -> RunConfig:
     # ── Step 2: Usernames ──
     console.print()
     console.print(progress_steps(1))
-    usernames = _step_usernames()
+    usernames = _step_usernames(config)
 
     # ── Step 3: Speed ──
     console.print()
@@ -143,14 +141,48 @@ async def setup_wizard(config: Config, settings: AppSettings) -> RunConfig:
 # Step 1: Proxies
 # ---------------------------------------------------------------------------
 
+async def _validate_proxies(proxies: list[str]) -> list[str]:
+    """Test proxies against a neutral HTTPS endpoint; return working ones."""
+    total = len(proxies)
+    if total == 0:
+        return []
+
+    console.print(f"[{C.MUTED}]Testing {total} proxies…[/]")
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        console=console,
+        transient=True,
+    ) as progress:
+        task = progress.add_task("Testing proxies", total=total)
+
+        def _on_done(done: int, _total: int) -> None:
+            progress.update(task, completed=done)
+
+        working, tested = await filter_working_proxies(
+            proxies,
+            timeout=PROXY_CHECK_TIMEOUT,
+            concurrency=PROXY_CHECK_CONCURRENCY,
+            on_done=_on_done,
+        )
+
+    if working:
+        ok(f"{len(working)}/{tested} proxies working")
+    else:
+        fail(f"0/{tested} proxies working")
+    return working
+
+
 async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
     """Guide user through proxy setup. Returns (proxies, remove_bad, scraped)."""
     proxies: list[str] = []
     remove_bad = False
     scraped = False
+    last_proxy_file: str = ""
 
     # Check for proxies from last session
-    existing = load_lines(DEFAULT_PROXY_FILE)
+    existing = clean_proxies(load_lines(DEFAULT_PROXY_FILE))
     reuse_cfg = config.get("reuse_proxies")  # None=ask, True=auto, False=skip
 
     if existing and reuse_cfg is None:
@@ -158,6 +190,7 @@ async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
         info_card(f"Found {len(existing)} proxies from last session.")
         if Confirm.ask("Reuse them?", default=False):
             proxies = existing
+            last_proxy_file = DEFAULT_PROXY_FILE
             ok(f"Reusing {len(proxies)} proxies")
             if Confirm.ask("Always reuse without asking?", default=False):
                 config.set("reuse_proxies", True)
@@ -166,6 +199,7 @@ async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
                 config.set("reuse_proxies", False)
     elif existing and reuse_cfg:
         proxies = existing
+        last_proxy_file = DEFAULT_PROXY_FILE
         ok(f"Auto-reusing {len(proxies)} proxies")
 
     if not proxies:
@@ -179,9 +213,16 @@ async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
 
         if mode == "f":
             proxy_path = Prompt.ask("Path to proxy file", default=_PROXY_FILE_DISPLAY)
-            proxies = load_lines(_resolve_input_path(proxy_path))
+            resolved = _resolve_input_path(proxy_path)
+            raw_proxies = load_lines(resolved)
+            proxies = clean_proxies(raw_proxies)
             if not proxies:
-                fail("No proxies found in that file.")
+                fail("No valid proxies found in that file.")
+            else:
+                skipped = len(raw_proxies) - len(proxies)
+                if skipped:
+                    info(f"{skipped} invalid or duplicate lines skipped.")
+                last_proxy_file = resolved
         elif mode == "p":
             console.print(f"\n[{C.PRIMARY}]Paste your proxies[/] [dim](one per line, empty line to finish)[/]")
             console.print(f"[{C.MUTED}]Format: login:pass@host:port[/]")
@@ -192,9 +233,12 @@ async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
                     break
                 lines_pasted.append(line.strip())
             if lines_pasted:
-                ensure_file(DEFAULT_PROXY_FILE)
-                Path(DEFAULT_PROXY_FILE).write_text("\n".join(lines_pasted), encoding="utf-8")
-                proxies = lines_pasted
+                cleaned = clean_proxies(lines_pasted)
+                if cleaned:
+                    proxies = cleaned
+                    last_proxy_file = DEFAULT_PROXY_FILE
+                else:
+                    fail("No valid proxies found in the pasted lines.")
             else:
                 fail("No proxies provided.")
         elif mode == "s":
@@ -203,22 +247,42 @@ async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
             if scraped_proxies:
                 proxies = scraped_proxies
                 scraped = True
+                last_proxy_file = DEFAULT_PROXY_FILE
         # mode "n" -> proxies stays empty (proxyless)
 
     if proxies:
-        tag = f" [{C.MUTED}](free)[/]" if scraped else ""
-        ok(f"{len(proxies)} proxies loaded{tag}")
+        # Free proxies are mostly dead, so always test them. For user lists,
+        # testing is offered but skippable.
+        should_test = scraped or (
+            len(proxies) > 1
+            and Confirm.ask("Test proxies now and drop dead ones? (recommended)", default=True)
+        )
+        if should_test:
+            proxies = await _validate_proxies(proxies)
+            if not proxies:
+                warn_card(
+                    f"[{C.WARNING}]No working proxies found — falling back to proxyless mode.[/]",
+                    f"[{C.MUTED}]Check your internet connection or try another proxy source.[/]",
+                )
+                scraped = False
+                last_proxy_file = ""
 
-        # Always ask about removing dead proxies (scraped or file)
+    if proxies:
+        tag = f" [{C.MUTED}](free)[/]" if scraped else ""
+        ok(f"{len(proxies)} proxies ready{tag}")
         if len(proxies) > 1:
-            remove_bad = Confirm.ask(
-                "Auto-remove dead proxies?", default=True
-            )
+            remove_bad = Confirm.ask("Auto-remove dead proxies during the run?", default=True)
+
+        if last_proxy_file == DEFAULT_PROXY_FILE:
+            ensure_file(DEFAULT_PROXY_FILE)
+            Path(DEFAULT_PROXY_FILE).write_text("\n".join(proxies) + "\n", encoding="utf-8")
+        config.set("last_proxy_file", last_proxy_file)
     else:
         warn_card(
             f"[{C.WARNING}]Running proxyless — expect heavy rate-limiting.[/]",
             f"[{C.MUTED}]Tip: close your Discord client to free up requests.[/]",
         )
+        config.set("last_proxy_file", "")
 
     return proxies, remove_bad, scraped
 
@@ -229,7 +293,7 @@ async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
 # ---------------------------------------------------------------------------
 
 
-def _step_usernames() -> list[str]:
+def _step_usernames(config: Config) -> list[str]:
     """Guide user through username list setup."""
     raw = Prompt.ask(
         f"[{C.PRIMARY}](f)ile[/] or [{C.PRIMARY}](g)enerate[/] usernames?",
@@ -241,22 +305,27 @@ def _step_usernames() -> list[str]:
 
     if mode == "file":
         names_path = Prompt.ask("Path to username file", default=_NAMES_FILE_DISPLAY)
-        usernames = load_lines(_resolve_input_path(names_path))
+        resolved = _resolve_input_path(names_path)
+        raw_names = load_lines(resolved)
+        usernames, skipped = clean_usernames(raw_names)
         if not usernames:
-            fail("File is empty — switching to generate mode.")
+            fail("File is empty or has no valid usernames — switching to generate mode.")
             mode = "generate"
         else:
             ok(f"Loaded {len(usernames)} usernames")
+            if skipped:
+                info(f"{skipped} invalid or duplicate entries skipped.")
+            config.set("last_names_file", resolved)
 
     if mode == "generate":
         length = IntPrompt.ask("Username length", default=4, choices=["2", "3", "4", "5"])
+        length = clamp_int(length, 4, 2, 5)
         total = len(USERNAME_CHARS) ** length
 
         if length >= 5:
-            # Too many combos for itertools.product (79M for 5 chars)
+            # Too many combos for itertools.product (69M for 5 chars)
             ok(f"Generating 50000 random {length}-char usernames (of {total:,} possible)...")
             seen: set[str] = set()
-            usernames = []
             while len(usernames) < 50000:
                 cand = "".join(random.choices(USERNAME_CHARS, k=length))
                 if cand not in seen and is_valid_username(cand):
@@ -264,11 +333,12 @@ def _step_usernames() -> list[str]:
                     usernames.append(cand)
         else:
             combos = ["".join(c) for c in itertools.product(USERNAME_CHARS, repeat=length)]
-            usernames = [c for c in combos if is_valid_username(c)]
-            usernames = random.sample(usernames, min(50000, len(usernames)))
+            valid = [c for c in combos if is_valid_username(c)]
+            usernames = random.sample(valid, min(50000, len(valid)))
 
         ensure_file(DEFAULT_NAMES_FILE)
-        Path(DEFAULT_NAMES_FILE).write_text("\n".join(usernames), encoding="utf-8")
+        Path(DEFAULT_NAMES_FILE).write_text("\n".join(usernames) + "\n", encoding="utf-8")
+        config.set("last_names_file", DEFAULT_NAMES_FILE)
         ok(f"Generated {len(usernames)} usernames (of {total:,} possible)")
 
     return usernames
@@ -283,23 +353,27 @@ def _step_speed(proxies: list[str], scraped: bool = False) -> tuple[int, int]:
     if not proxies:
         info("Proxyless mode — 1 worker with delay.")
         delay = IntPrompt.ask("Delay between requests (seconds)", default=5)
-        return 1, delay
+        if delay < 1:
+            warn_card("Delay must be at least 1 second — using 1.")
+        return 1, clamp_int(delay, 5, 1, 3600)
+
+    def _ask_workers(default: int) -> int:
+        value = IntPrompt.ask("Concurrent workers", default=default)
+        if value > MAX_CONCURRENCY:
+            warn_card(f"Capped at {MAX_CONCURRENCY} — beyond this the program freezes.")
+        elif value < 1:
+            warn_card("Workers must be at least 1 — using 1.")
+        return clamp_int(value, default, 1, MAX_CONCURRENCY)
 
     if scraped:
         info("Free proxy mode — high concurrency, short timeout.")
-        conc = IntPrompt.ask("Concurrent workers", default=50)
-        if conc > MAX_CONCURRENCY:
-            warn_card(f"Capped at {MAX_CONCURRENCY} — beyond this the program freezes.")
-            conc = MAX_CONCURRENCY
-        timeout = IntPrompt.ask("Request timeout (seconds)", default=5)
+        conc = _ask_workers(50)
+        timeout = clamp_int(IntPrompt.ask("Request timeout (seconds)", default=5), 5, 1, 120)
         return conc, timeout
 
     default_conc = min(MAX_CONCURRENCY, max(10, len(proxies) * 5))
-    concurrency = IntPrompt.ask("Concurrent workers", default=default_conc)
-    if concurrency > MAX_CONCURRENCY:
-        warn_card(f"Capped at {MAX_CONCURRENCY} — beyond this the program freezes.")
-        concurrency = MAX_CONCURRENCY
-    timeout = IntPrompt.ask("Request timeout (seconds)", default=10)
+    concurrency = _ask_workers(default_conc)
+    timeout = clamp_int(IntPrompt.ask("Request timeout (seconds)", default=10), 10, 1, 120)
     return concurrency, timeout
 
 
@@ -312,37 +386,44 @@ def _step_webhook(config: Config) -> tuple[str | None, str | None]:
 
     # Already saved and set to always use
     saved_url = config.get("webhook")
-    saved_msg = config.get("webhook_message", "**<name>** available | <t:time:R>")
+    saved_msg = config.get("webhook_message") or DEFAULT_WEBHOOK_MESSAGE
     always = config.get("webhook_always", False)
 
     if always and saved_url:
-        ok(f"Using saved webhook")
+        ok("Using saved webhook")
         return saved_url, saved_msg
 
     # Ask if they want webhook
     if saved_url and not always:
         if not Confirm.ask(
-            f"Use webhook? [dim](saved from last session)[/]", default=True
+            "Use webhook? [dim](saved from last session)[/]", default=True
         ):
             if Confirm.ask("Forget saved webhook?", default=False):
                 config.set("webhook", "")
                 config.set("webhook_message", "")
+                config.set("webhook_always", False)
             return None, None
         webhook_url = saved_url
-        webhook_msg = config.get("webhook_message", "**<name>** available | <t:time:R>")
+        webhook_msg = saved_msg
     else:
         if not Confirm.ask("Send hits to a Discord webhook?", default=False):
             return None, None
 
-        webhook_url = Prompt.ask("Webhook URL")
-        if not webhook_url.strip():
-            info("Empty URL — webhook disabled.")
+        webhook_url = ""
+        for _ in range(3):
+            candidate = Prompt.ask("Webhook URL").strip()
+            if _WEBHOOK_RE.match(candidate):
+                webhook_url = candidate
+                break
+            fail("That does not look like a Discord webhook URL.")
+        if not webhook_url:
+            info("Webhook disabled.")
             return None, None
 
         console.print(f"[{C.MUTED}]Hits are sent in batches to avoid rate-limits.[/]")
         webhook_msg = Prompt.ask(
             "Message template per hit [dim](<name> <time> <elapsed>)[/]",
-            default="**<name>** available | <t:time:R>",
+            default=DEFAULT_WEBHOOK_MESSAGE,
         )
 
     # Save & always-use
@@ -396,8 +477,10 @@ async def _scrape_proxies() -> list[str]:
                         console.print(f"  [{C.DANGER}]✗[/] {name} HTTP {resp.status}")
                         return []
                     text = await resp.text()
-                    found = [p.strip() for p in text.splitlines()
-                             if _PROXY_RE.match(p.strip())]
+                    found = [
+                        p for p in (line.strip() for line in text.splitlines())
+                        if is_valid_proxy(p)
+                    ]
                     console.print(f"  [{C.SUCCESS}]✓[/] {name} {len(found)} proxies")
                     return found
         except Exception as e:
