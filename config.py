@@ -24,7 +24,7 @@ RESULTS_DIR = PROJECT_ROOT / "results"
 # Constants
 # ---------------------------------------------------------------------------
 
-VERSION = "3.3.1"
+VERSION = "3.3.2"
 ENDPOINT = "https://discord.com/api/v9/unique-username/username-attempt-unauthed"
 USERNAME_CHARS = string.ascii_lowercase + string.digits + "_" + "."
 MAX_CONCURRENCY = 2000  # hard cap — beyond this asyncio/aiohttp stalls

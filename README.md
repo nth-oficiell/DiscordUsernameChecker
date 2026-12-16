@@ -1,7 +1,7 @@
-# ☁️ CloudChecker v3.3.1
+# ☁️ CloudChecker v3.3.2
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-3.3.1-0A84FF?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-3.3.2-0A84FF?style=for-the-badge" />
   <img src="https://img.shields.io/badge/python-3.9%2B-30D158?style=for-the-badge" />
   <img src="https://img.shields.io/badge/async-aiohttp-FF9F0A?style=for-the-badge" />
   <img src="https://hits.sh/github.com/nth-oficiell/DiscordUsernameChecker.svg?style=for-the-badge&label=views&color=98989D" />
@@ -21,6 +21,9 @@ CloudChecker checks Discord username availability through Discord's public usern
 ---
 
 ## 🆕 What changed in 3.3
+
+**3.3.2**
+- On Windows, asyncio no longer prints `ConnectionResetError` tracebacks when a proxy closes a connection. The request is still retried as usual.
 
 **3.3.1**
 - The pre-run proxy test was removed. The check starts right away; dead proxies are dropped during the run by the proxy pool.
@@ -186,4 +189,4 @@ Automated checking may conflict with Discord's Terms of Service. Use this tool a
 - **Author** — [cloudzik1337](https://guns.lol/cloudzik1337)
 - **Original** — `old/v1_threaded/old.py`
 
-<sub>made with DeepSeek · polished in v3.2, v3.3 and v3.3.1</sub>
+<sub>made with DeepSeek · polished in v3.2, v3.3, v3.3.1 and v3.3.2</sub>
