@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.1 – Discord username availability checker.
+"""CloudChecker v3.3 – Discord username availability checker.
 
 Async engine, circuit-breaker for rotating proxies.
 """
@@ -24,34 +24,38 @@ _sslproto.SSLProtocol.eof_received = _safe_eof
 
 import argparse
 import asyncio
+import itertools
 import sys
 import time
-from pathlib import Path
+from collections import deque
 
 import aiohttp
 from rich.live import Live
 
 from config import (
-    PROJECT_ROOT,
     DATA_DIR,
+    DEFAULT_WEBHOOK_MESSAGE,
     LOGS_DIR,
     MAX_CONCURRENCY,
     RESULTS_DIR,
+    VERSION,
     AppSettings,
     Config,
     RunConfig,
     Stats,
+    clamp_int,
+    clean_usernames,
     ensure_dir,
     ensure_file,
+    load_lines,
 )
-from proxy import ProxyManager
 from engine import (
     Checker,
     CircuitBreaker,
     WebhookSender,
     set_debug,
-    dbg,
 )
+from proxy import ProxyManager, clean_proxies
 from ui import (
     C,
     banner,
@@ -83,7 +87,7 @@ def parse_args() -> AppSettings:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"CloudChecker v{__import__('config').VERSION}",
+        version=f"CloudChecker v{VERSION}",
     )
     args = parser.parse_args()
     return AppSettings(debug=args.debug, no_wizard=args.no_wizard)
@@ -95,12 +99,15 @@ def parse_args() -> AppSettings:
 
 async def _rps_calculator(stats: Stats, stop_event: asyncio.Event) -> None:
     """Update stats.rps and stats.checks_rps every second."""
+    prev = stats.snapshot()
     while not stop_event.is_set():
-        prev_req = stats.requests
-        prev_done = stats.works + stats.taken
-        await asyncio.sleep(1)
-        await stats.set_rps(float(stats.requests - prev_req))
-        await stats.set_checks_rps(float(stats.works + stats.taken - prev_done))
+        await asyncio.sleep(1.0)
+        cur = stats.snapshot()
+        stats.set_rps(float(cur["requests"] - prev["requests"]))
+        stats.set_checks_rps(
+            float((cur["works"] + cur["taken"]) - (prev["works"] + prev["taken"]))
+        )
+        prev = cur
 
 
 # ---------------------------------------------------------------------------
@@ -110,35 +117,53 @@ async def _rps_calculator(stats: Stats, stop_event: asyncio.Event) -> None:
 async def _run_checker(cfg: RunConfig, settings: AppSettings) -> None:
     """Core async checker with live display."""
 
-    _hits_path = RESULTS_DIR / "hits.txt"
-    _hits_path.parent.mkdir(parents=True, exist_ok=True)
-    _hits_file = _hits_path.open("a", encoding="utf-8")
-    _hits_lock = asyncio.Lock()
+    # ── Clean inputs & clamp settings ──
+    proxies = clean_proxies(cfg.proxies)
+    proxyless = not proxies
+    concurrency = clamp_int(cfg.concurrency, 50, 1, MAX_CONCURRENCY)
+    timeout = clamp_int(cfg.timeout, 10, 1, 3600)
+    if proxyless:
+        concurrency = 1  # proxyless mode is intentionally slow
 
-    pm = ProxyManager(cfg.proxies, remove_on_fail=cfg.remove_bad_proxies, scored=cfg.scraped)
+    names, skipped = clean_usernames(cfg.usernames)
+    if skipped:
+        console.print(f"[{C.MUTED}]{skipped} invalid or duplicate usernames skipped.[/]")
+    if not names:
+        console.print(f"[{C.DANGER}]No valid usernames to check.[/]")
+        return
+
+    ensure_dir(RESULTS_DIR)
+    hits_path = RESULTS_DIR / "hits.txt"
+    unchecked_path = RESULTS_DIR / "unchecked.txt"
+    hits_file = hits_path.open("a", encoding="utf-8")
+    io_lock = asyncio.Lock()
+
+    pm = ProxyManager(proxies, remove_on_fail=cfg.remove_bad_proxies, scored=cfg.scraped)
     stats = Stats()
     start_time = time.time()
-    proxyless = not cfg.proxies
-
-    # Safety-cap concurrency (saved configs or --no-wizard could hold old values)
-    if cfg.concurrency > MAX_CONCURRENCY:
-        cfg.concurrency = MAX_CONCURRENCY
 
     # Bump file-descriptor limit (macOS defaults to 256)
     try:
         import resource as _resource
-        _soft, _hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
-        _resource.setrlimit(_resource.RLIMIT_NOFILE, (_hard if _hard > 1024 else 4096, _hard))
+        soft, hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+        target = 4096
+        if hard != _resource.RLIM_INFINITY:
+            target = min(target, hard)
+        if soft < target:
+            _resource.setrlimit(_resource.RLIMIT_NOFILE, (target, hard))
     except Exception:
         pass
 
-    # Shared session — hard-cap connections to avoid OS/event-loop stalls
+    # One shared session. Each worker has at most one request in flight, so
+    # `concurrency + headroom` connections are enough. Keep-alive is kept for
+    # 60 s so proxies with reusable tunnels stay warm.
     connector = aiohttp.TCPConnector(
-        limit=MAX_CONCURRENCY * 2,
+        limit=max(16, concurrency + 10),
         limit_per_host=0,
         force_close=False,
         enable_cleanup_closed=True,
         ttl_dns_cache=300,
+        keepalive_timeout=60,
     )
     session_timeout = aiohttp.ClientTimeout(
         total=None,
@@ -154,90 +179,93 @@ async def _run_checker(cfg: RunConfig, settings: AppSettings) -> None:
     # Circuit breaker for rotating proxies
     cb: CircuitBreaker | None = None
     paused = False
-    if pm.is_single and not pm.is_proxyless:
-        async def _on_circuit_open():
+    if pm.is_single:
+        async def _on_circuit_open() -> None:
             nonlocal paused
             paused = True
-            await stats.inc_circuit_open()
+            stats.inc_circuit_open()
             await asyncio.sleep(2.0)
             paused = False
         cb = CircuitBreaker(threshold=10, window=2.0, cooldown=2.0, on_open=_on_circuit_open)
 
-    http_timeout = 5 if proxyless else cfg.timeout
+    http_timeout = 5 if proxyless else timeout
     checker = Checker(pm, timeout=http_timeout, scraped=cfg.scraped, circuit_breaker=cb, stats=stats)
 
     # Webhook sender
     webhook: WebhookSender | None = None
-    if cfg.webhook_url and cfg.webhook_message:
+    if cfg.webhook_url:
         webhook = WebhookSender(
-            cfg.webhook_url, cfg.webhook_message, session, start_time,
+            cfg.webhook_url,
+            cfg.webhook_message or DEFAULT_WEBHOOK_MESSAGE,
+            session,
+            start_time,
         )
 
-    # Atomic index into the username list
-    names = list(cfg.usernames)
     total = len(names)
-    _idx_lock = asyncio.Lock()
-    _next_idx = 0
+    # Single event loop: handing out names needs no lock.
+    names_iter = iter(names)
+    dispatched = 0
 
-    async def _next_task() -> tuple[int, str] | None:
-        nonlocal _next_idx
-        async with _idx_lock:
-            if _next_idx >= total:
-                return None
-            i = _next_idx
-            _next_idx += 1
-        return i, names[i]
+    def _next_name() -> str | None:
+        nonlocal dispatched
+        name = next(names_iter, None)
+        if name is not None:
+            dispatched += 1
+        return name
 
-    recent_hits: list[str] = []
-    request_log: list[str] = []
+    stop_workers = asyncio.Event()
+    recent_hits: deque[str] = deque(maxlen=12)
+    request_log: deque[str] = deque(maxlen=24)
+    unchecked_count = 0
+
+    async def _mark_unchecked(name: str) -> None:
+        nonlocal unchecked_count
+        unchecked_count += 1
+        async with io_lock:
+            with unchecked_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"{name}\n")
 
     # Worker
     async def _worker(worker_id: int) -> None:
-        while True:
-            t = await _next_task()
-            if t is None:
+        while not stop_workers.is_set():
+            name = _next_name()
+            if name is None:
                 return
-            idx, name = t
 
             try:
                 result, data, code = await checker.check(session, name)
-
-                if result is True:
-                    await stats.inc_works()
-                    async with _hits_lock:
-                        _hits_file.write(f"{name}\n")
-                        _hits_file.flush()
-                    recent_hits.append(name)
-                    request_log.append(f"[{C.SUCCESS}]✓[/] {name}")
-                    if webhook:
-                        webhook.enqueue(name)
-
-                elif result is False:
-                    await stats.inc_taken()
-                    request_log.append(f"[{C.DANGER}]✗[/] {name}")
-
-                elif result == "EXHAUSTED":
-                    request_log.append(f"[{C.WARNING}]![/] proxies exhausted")
-
-                else:
-                    request_log.append(f"[{C.WARNING}]?[/] {name}")
-
-                if proxyless:
-                    await asyncio.sleep(cfg.timeout)
-
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 request_log.append(f"[{C.DANGER}]!![/] {name}")
+                await _mark_unchecked(name)
                 continue
 
-    # Start background tasks
-    stop_rps = asyncio.Event()
-    rps_task = asyncio.create_task(_rps_calculator(stats, stop_rps))
-    webhook_task = asyncio.create_task(webhook.run()) if webhook else None
+            if result is True:
+                stats.inc_works()
+                async with io_lock:
+                    hits_file.write(f"{name}\n")
+                    hits_file.flush()
+                recent_hits.append(name)
+                request_log.append(f"[{C.SUCCESS}]✓[/] {name}")
+                if webhook:
+                    webhook.enqueue(name)
 
-    # Create worker tasks
-    pending: set[asyncio.Task] = {
-        asyncio.create_task(_worker(i)) for i in range(cfg.concurrency)
-    }
+            elif result is False:
+                stats.inc_taken()
+                request_log.append(f"[{C.DANGER}]✗[/] {name}")
+
+            elif result == "EXHAUSTED":
+                stop_workers.set()
+                await _mark_unchecked(name)
+                request_log.append(f"[{C.WARNING}]![/] proxies exhausted")
+
+            else:
+                await _mark_unchecked(name)
+                request_log.append(f"[{C.WARNING}]?[/] {name}")
+
+            if proxyless and not stop_workers.is_set():
+                await asyncio.sleep(timeout)
 
     # Build live display function
     def _live_render():
@@ -253,10 +281,20 @@ async def _run_checker(cfg: RunConfig, settings: AppSettings) -> None:
             checks_rps=stats.checks_rps,
             elapsed=time.time() - start_time,
             proxy_alive=pm.alive_count,
+            proxyless=proxyless,
             paused=paused,
-            recent=recent_hits,
-            feed=request_log,
+            recent=list(recent_hits),
+            feed=list(request_log),
         )
+
+    # Start background tasks
+    stop_rps = asyncio.Event()
+    rps_task = asyncio.create_task(_rps_calculator(stats, stop_rps))
+    webhook_task = asyncio.create_task(webhook.run()) if webhook else None
+    worker_ids = itertools.count()
+    pending: set[asyncio.Task] = {
+        asyncio.create_task(_worker(next(worker_ids))) for _ in range(concurrency)
+    }
 
     console.print()
     try:
@@ -267,12 +305,10 @@ async def _run_checker(cfg: RunConfig, settings: AppSettings) -> None:
                 # Remove completed tasks
                 pending = {w for w in pending if not w.done()}
 
-                # Refill workers if any crashed
-                while _next_idx < total and len(pending) < cfg.concurrency:
-                    pending.add(asyncio.create_task(_worker(len(pending))))
-
-                if not pending and _next_idx >= total:
-                    break
+                # Refill workers if any crashed (unless proxies are exhausted)
+                if not stop_workers.is_set():
+                    while dispatched < total and len(pending) < concurrency:
+                        pending.add(asyncio.create_task(_worker(next(worker_ids))))
 
                 live.update(_live_render())
     except asyncio.CancelledError:
@@ -280,18 +316,30 @@ async def _run_checker(cfg: RunConfig, settings: AppSettings) -> None:
     finally:
         stop_rps.set()
         rps_task.cancel()
+        await asyncio.gather(rps_task, return_exceptions=True)
+
         for w in pending:
             w.cancel()
-        if webhook_task:
-            webhook_task.cancel()
-        await asyncio.sleep(0)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        # Flush remaining webhook hits before closing the session.
+        if webhook_task is not None:
+            if not webhook_task.done():
+                webhook.close()
+                try:
+                    await asyncio.wait_for(asyncio.shield(webhook_task), timeout=30)
+                except Exception:
+                    webhook_task.cancel()
+            await asyncio.gather(webhook_task, return_exceptions=True)
+
+        hits_file.close()
+        await session.close()
 
     # Final summary
     elapsed = time.time() - start_time
-    snap = await stats.snapshot()
-
-    _hits_file.close()
-    await session.close()
+    snap = stats.snapshot()
+    await checker.flush_errors()
 
     final_summary(
         requests=snap["requests"],
@@ -302,6 +350,7 @@ async def _run_checker(cfg: RunConfig, settings: AppSettings) -> None:
         elapsed=elapsed,
         peak_rps=snap["peak_rps"],
         best_streak=snap["best_streak"],
+        unchecked=unchecked_count,
     )
 
 
@@ -326,12 +375,15 @@ def main() -> None:
     try:
         if settings.no_wizard:
             # Quick start: load from config + saved files
-            from config import load_lines
             console.print(banner())
-            proxy_file = config.get("last_proxy_file", str(DATA_DIR / "proxies.txt"))
-            names_file = config.get("last_names_file", str(DATA_DIR / "names_to_check.txt"))
-            proxies = load_lines(proxy_file)
-            usernames = load_lines(names_file)
+            proxy_file = config.get("last_proxy_file")
+            names_file = config.get("last_names_file")
+            if proxy_file is None:
+                proxy_file = str(DATA_DIR / "proxies.txt")
+            if names_file is None:
+                names_file = str(DATA_DIR / "names_to_check.txt")
+            proxies = load_lines(proxy_file) if proxy_file else []
+            usernames = load_lines(names_file) if names_file else []
             if not proxies:
                 console.print(f"[{C.WARNING}]No proxies found – running proxyless.[/]")
             if not usernames:
@@ -344,8 +396,8 @@ def main() -> None:
                 concurrency=config.get("concurrency", 50),
                 timeout=config.get("timeout", 10),
                 scraped=False,
-                webhook_url=config.get("webhook"),
-                webhook_message=config.get("webhook_message"),
+                webhook_url=config.get("webhook") or None,
+                webhook_message=config.get("webhook_message") or DEFAULT_WEBHOOK_MESSAGE,
             )
             console.print(f"[{C.MUTED}]Skipping wizard – {len(proxies)} proxies, {len(usernames)} usernames[/]")
         else:
