@@ -1,7 +1,7 @@
-# ☁️ CloudChecker v3.3
+# ☁️ CloudChecker v3.3.1
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-3.3.0-0A84FF?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-3.3.1-0A84FF?style=for-the-badge" />
   <img src="https://img.shields.io/badge/python-3.9%2B-30D158?style=for-the-badge" />
   <img src="https://img.shields.io/badge/async-aiohttp-FF9F0A?style=for-the-badge" />
   <img src="https://hits.sh/github.com/nth-oficiell/DiscordUsernameChecker.svg?style=for-the-badge&label=views&color=98989D" />
@@ -22,6 +22,9 @@ CloudChecker checks Discord username availability through Discord's public usern
 
 ## 🆕 What changed in 3.3
 
+**3.3.1**
+- The pre-run proxy test was removed. The check starts right away; dead proxies are dropped during the run by the proxy pool.
+
 **Faster hot path**
 - Stats counters no longer take a lock or `await` on every request. They are plain counters updated on the single event loop.
 - Workers take usernames from a shared iterator without a per-name lock.
@@ -30,9 +33,6 @@ CloudChecker checks Discord username availability through Discord's public usern
 - Webhook and UI work stay off the request path.
 
 **Better proxies**
-- Proxies are tested before a run against a neutral HTTPS endpoint (Cloudflare `generate_204`, not Discord). Each proxy receives one GET; working proxies are kept.
-  - Free scraped lists are always tested.
-  - Your own lists are tested when you accept the prompt (recommended).
 - The proxy pool tracks health and latency (smoothed average):
   - Free proxies are picked by weight = score ÷ latency, so fast working proxies get used more often.
   - Your own proxies are picked among the ready ones by weight = 1 ÷ latency once latency is known, so slow proxies get less traffic.
@@ -40,7 +40,6 @@ CloudChecker checks Discord username availability through Discord's public usern
   - A `429` puts that proxy on cooldown for `retry_after`. When every remaining free proxy is only cooling down, the tool waits briefly for the earliest one instead of stopping the run.
   - On a single rotating gateway, repeated connection errors or `429`s pause all workers through the circuit breaker.
 - Duplicate proxies are detected by `host:port` (ignoring login and scheme), because Discord rate-limits per IP.
-- `ProxyManager.validate()` now uses one shared session and checks working proxies correctly.
 
 **Still from 3.2**
 - `--no-wizard` reuses the last proxy and username files.
@@ -114,13 +113,13 @@ This reuses the saved settings and the last proxy and username files. Add `-d` /
 ## 🔧 The Wizard
 
 ```
- Step 1  ● Proxies   — file, paste, or scrape public lists + test before run
+ Step 1  ● Proxies   — file, paste, or scrape public lists
  Step 2  ○ Usernames — file or generate
  Step 3  ○ Speed     — concurrency + timeout
  Step 4  ○ Webhook   — optional Discord notifications
 ```
 
-Settings are saved to `data/config.json`. When a proxy list is validated, dead proxies are dropped from `data/proxies.txt` (for the default file).
+Settings are saved to `data/config.json`. Pasted and scraped proxy lists are saved to `data/proxies.txt`.
 
 ---
 
@@ -128,15 +127,11 @@ Settings are saved to `data/config.json`. When a proxy list is validated, dead p
 
 | Mode | Setup | Notes |
 |------|-------|-------|
-| 🟢 Your proxies | file or paste | Best performance. Supports `host:port`, `user:pass@host:port`, with optional `http://` / `https://`. A prompt offers a quick proxy test before running. |
-| 🟡 Free scrape | one key press | Scrapes 17 public HTTP proxy lists, dedupes by `host:port`, tests each proxy, then scores and rotates the working ones by latency. Free proxies are unreliable; expect failures. |
+| 🟢 Your proxies | file or paste | Best performance. Supports `host:port`, `user:pass@host:port`, with optional `http://` / `https://`. Dead proxies are cooled down and removed during the run. |
+| 🟡 Free scrape | one key press | Scrapes 17 public HTTP proxy lists, dedupes by `host:port`, then scores and rotates them by latency. Bad proxies lose score and are dropped. Free proxies are unreliable; expect failures. |
 | 🔴 Proxyless | automatic fallback | 1 worker with a delay between checks. Discord will rate-limit you; the tool waits when told to. |
 
 Speed depends on your proxies, their latency, and Discord's rate limits. The tool honours `retry_after` cooldowns instead of retrying in a tight loop.
-
-### Proxy test endpoint
-
-The pre-run test sends one HTTPS `GET` per proxy to `https://cp.cloudflare.com/generate_204` and expects HTTP 2xx/3xx. It is not a Discord request, so validation spends no Discord rate limits. You can change `PROXY_CHECK_URL`, `PROXY_CHECK_TIMEOUT` and `PROXY_CHECK_CONCURRENCY` in `config.py` (for example to `https://www.gstatic.com/generate_204`).
 
 ---
 
@@ -145,7 +140,7 @@ The pre-run test sends one HTTPS `GET` per proxy to `https://cp.cloudflare.com/g
 | Path | Purpose |
 |------|---------|
 | `data/config.json` | Saved settings (including the webhook URL — keep it private) |
-| `data/proxies.txt` | Last pasted / scraped / validated proxy list |
+| `data/proxies.txt` | Last pasted / scraped proxy list |
 | `data/names_to_check.txt` | Last generated username list |
 | `results/hits.txt` | Available usernames found (appended across runs) |
 | `results/unchecked.txt` | Names that could not be checked (network errors, no proxies left) |
@@ -157,7 +152,6 @@ The pre-run test sends one HTTPS `GET` per proxy to `https://cp.cloudflare.com/g
 
 ## 🧩 Error handling
 
-- **Proxy test fails for all proxies:** the wizard falls back to proxyless mode instead of running with dead proxies.
 - **429 rate limit:** reads `retry_after`. Proxyless/static modes wait or put that proxy on cooldown; scraped proxies are marked rate-limited and other proxies are used; a single rotating gateway feeds the circuit breaker.
 - **Connection errors:** static proxies get a cooldown and are marked dead after 2 failures in a row (when auto-remove is on). Free proxies lose score and are dropped at 0.
 - **All free proxies cooling down:** the pool waits up to 15 s for the earliest cooldown to end, then continues. If proxies are dead or the wait is longer, the run stops and saves remaining names to `results/unchecked.txt`.
@@ -170,9 +164,9 @@ The pre-run test sends one HTTPS `GET` per proxy to `https://cp.cloudflare.com/g
 
 ```
 checker.py         entry point & runner
-config.py          settings, Stats, JSON config, helpers, proxy check settings
-wizard.py          interactive setup, proxy scraper, proxy test
-proxy.py           proxy pool: validation, health, latency, rotation, scoring
+config.py          settings, Stats, JSON config, helpers
+wizard.py          interactive setup, proxy scraper
+proxy.py           proxy pool: health, latency, rotation, scoring
 engine.py          HTTP checker, circuit breaker, webhook
 ui.py              rich-powered live dashboard
 run.sh             launcher (creates .venv, installs requirements)
@@ -192,4 +186,4 @@ Automated checking may conflict with Discord's Terms of Service. Use this tool a
 - **Author** — [cloudzik1337](https://guns.lol/cloudzik1337)
 - **Original** — `old/v1_threaded/old.py`
 
-<sub>made with DeepSeek · polished in v3.2 and v3.3</sub>
+<sub>made with DeepSeek · polished in v3.2, v3.3 and v3.3.1</sub>

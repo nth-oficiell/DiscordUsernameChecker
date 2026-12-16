@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 
 import aiohttp
-from rich.progress import BarColumn, Progress, TextColumn
 from rich.prompt import Confirm, IntPrompt, Prompt
 
 from config import (
@@ -19,8 +18,6 @@ from config import (
     DEFAULT_WEBHOOK_MESSAGE,
     MAX_CONCURRENCY,
     PROJECT_ROOT,
-    PROXY_CHECK_CONCURRENCY,
-    PROXY_CHECK_TIMEOUT,
     USERNAME_CHARS,
     AppSettings,
     Config,
@@ -31,7 +28,7 @@ from config import (
     is_valid_username,
     load_lines,
 )
-from proxy import clean_proxies, filter_working_proxies, is_valid_proxy
+from proxy import clean_proxies, is_valid_proxy
 from ui import (
     C,
     banner,
@@ -141,39 +138,6 @@ async def setup_wizard(config: Config, settings: AppSettings) -> RunConfig:
 # Step 1: Proxies
 # ---------------------------------------------------------------------------
 
-async def _validate_proxies(proxies: list[str]) -> list[str]:
-    """Test proxies against a neutral HTTPS endpoint; return working ones."""
-    total = len(proxies)
-    if total == 0:
-        return []
-
-    console.print(f"[{C.MUTED}]Testing {total} proxies…[/]")
-    with Progress(
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TextColumn("{task.completed}/{task.total}"),
-        console=console,
-        transient=True,
-    ) as progress:
-        task = progress.add_task("Testing proxies", total=total)
-
-        def _on_done(done: int, _total: int) -> None:
-            progress.update(task, completed=done)
-
-        working, tested = await filter_working_proxies(
-            proxies,
-            timeout=PROXY_CHECK_TIMEOUT,
-            concurrency=PROXY_CHECK_CONCURRENCY,
-            on_done=_on_done,
-        )
-
-    if working:
-        ok(f"{len(working)}/{tested} proxies working")
-    else:
-        fail(f"0/{tested} proxies working")
-    return working
-
-
 async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
     """Guide user through proxy setup. Returns (proxies, remove_bad, scraped)."""
     proxies: list[str] = []
@@ -249,23 +213,6 @@ async def _step_proxies(config: Config) -> tuple[list[str], bool, bool]:
                 scraped = True
                 last_proxy_file = DEFAULT_PROXY_FILE
         # mode "n" -> proxies stays empty (proxyless)
-
-    if proxies:
-        # Free proxies are mostly dead, so always test them. For user lists,
-        # testing is offered but skippable.
-        should_test = scraped or (
-            len(proxies) > 1
-            and Confirm.ask("Test proxies now and drop dead ones? (recommended)", default=True)
-        )
-        if should_test:
-            proxies = await _validate_proxies(proxies)
-            if not proxies:
-                warn_card(
-                    f"[{C.WARNING}]No working proxies found — falling back to proxyless mode.[/]",
-                    f"[{C.MUTED}]Check your internet connection or try another proxy source.[/]",
-                )
-                scraped = False
-                last_proxy_file = ""
 
     if proxies:
         tag = f" [{C.MUTED}](free)[/]" if scraped else ""
