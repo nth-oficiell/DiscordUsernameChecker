@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.1 – Configuration, constants, helpers, and data models."""
+"""CloudChecker v3.3 – Configuration, constants, helpers, and data models."""
 
 from __future__ import annotations
 
 import json
+import os
 import string
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable
 
 # ---------------------------------------------------------------------------
 # Paths – resolved relative to project root
@@ -22,10 +24,18 @@ RESULTS_DIR = PROJECT_ROOT / "results"
 # Constants
 # ---------------------------------------------------------------------------
 
-VERSION = "3.1.0"
+VERSION = "3.3.0"
 ENDPOINT = "https://discord.com/api/v9/unique-username/username-attempt-unauthed"
 USERNAME_CHARS = string.ascii_lowercase + string.digits + "_" + "."
 MAX_CONCURRENCY = 2000  # hard cap — beyond this asyncio/aiohttp stalls
+DEFAULT_WEBHOOK_MESSAGE = "**<name>** available | <t:time:R>"
+
+# Neutral HTTPS endpoint used to test proxies before a run.
+# It is not Discord, so validation does not spend Discord rate limits.
+# Any lightweight URL returning HTTP 2xx/3xx works (e.g. gstatic.com/generate_204).
+PROXY_CHECK_URL = "https://cp.cloudflare.com/generate_204"
+PROXY_CHECK_TIMEOUT = 5.0
+PROXY_CHECK_CONCURRENCY = 250
 
 
 # ---------------------------------------------------------------------------
@@ -34,6 +44,7 @@ MAX_CONCURRENCY = 2000  # hard cap — beyond this asyncio/aiohttp stalls
 
 class C:
     """Semantic colour constants – vibrant terminal-optimized palette."""
+
     PRIMARY   = "#0A84FF"   # bright blue – headers, accents, borders
     SUCCESS   = "#30D158"   # bright green – available, hits
     DANGER    = "#FF453A"   # bright red – taken, errors
@@ -63,9 +74,25 @@ def ensure_file(filepath: str | Path, *, clean: bool = False) -> None:
 def load_lines(filepath: str | Path) -> list[str]:
     """Read non-empty lines from a file. Returns [] if missing."""
     path = Path(filepath)
-    if not path.exists():
+    if not path.exists() or not path.is_file():
         return []
-    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def clamp_int(value, default: int, minimum: int, maximum: int | None = None) -> int:
+    """Convert *value* to an int and clamp it to [minimum, maximum]."""
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        result = default
+    result = max(minimum, result)
+    if maximum is not None:
+        result = min(result, maximum)
+    return result
 
 
 def is_valid_username(name: str) -> bool:
@@ -85,6 +112,28 @@ def is_valid_username(name: str) -> bool:
     return all(c in USERNAME_CHARS for c in name)
 
 
+def clean_usernames(names: Iterable[str]) -> tuple[list[str], int]:
+    """Normalize, validate and dedupe usernames.
+
+    Discord usernames are lower-case, so input is lower-cased. Returns
+    ``(valid_unique_names, skipped_count)`` where *skipped_count* counts
+    invalid or duplicate entries.
+    """
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    skipped = 0
+    for raw in names:
+        name = raw.strip().lower()
+        if not name:
+            continue
+        if name in seen or not is_valid_username(name):
+            skipped += 1
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    return cleaned, skipped
+
+
 # ---------------------------------------------------------------------------
 # Persistent JSON config
 # ---------------------------------------------------------------------------
@@ -99,19 +148,36 @@ class Config:
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists() and self._path.stat().st_size > 0:
-            self._data = json.loads(self._path.read_text(encoding="utf-8"))
-        else:
-            self._path.write_text("{}", encoding="utf-8")
+        if not self._path.exists() or self._path.stat().st_size == 0:
+            self._save()
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("config root must be a JSON object")
+            self._data = data
+        except (json.JSONDecodeError, OSError, ValueError):
+            # Keep the broken file for inspection, then start fresh.
+            try:
+                self._path.replace(self._path.with_name(self._path.name + ".bak"))
+            except OSError:
+                pass
+            self._data = {}
+            self._save()
+
+    def _save(self) -> None:
+        """Write atomically so a crash cannot leave a half-written config."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        os.replace(tmp, self._path)
 
     def get(self, key: str, default=None):
         return self._data.get(key, default)
 
     def set(self, key: str, value) -> None:
         self._data[key] = value
-        self._path.write_text(
-            json.dumps(self._data, indent=2), encoding="utf-8"
-        )
+        self._save()
 
     def get_all(self) -> dict:
         return dict(self._data)
@@ -144,7 +210,7 @@ class RunConfig:
 
 @dataclass
 class Stats:
-    """Thread-safe stats counter."""
+    """Stats counters. Lock-free: one event loop, updates contain no awaits."""
     requests: int = 0
     works: int = 0
     taken: int = 0
@@ -155,56 +221,43 @@ class Stats:
     peak_rps: float = 0.0
     best_streak: int = 0
     _streak: int = 0
-    _lock: field(default_factory=lambda: __import__("asyncio").Lock) = field(default=None, init=False, repr=False)  # type: ignore
 
-    def __post_init__(self) -> None:
-        import asyncio
-        self._lock = asyncio.Lock()
+    def inc_requests(self, count: int = 1) -> None:
+        self.requests += count
 
-    async def inc_requests(self) -> None:
-        async with self._lock:
-            self.requests += 1
+    def inc_works(self) -> None:
+        self.works += 1
+        self._streak += 1
+        if self._streak > self.best_streak:
+            self.best_streak = self._streak
 
-    async def inc_works(self) -> None:
-        async with self._lock:
-            self.works += 1
-            self._streak += 1
-            if self._streak > self.best_streak:
-                self.best_streak = self._streak
+    def inc_taken(self) -> None:
+        self.taken += 1
+        self._streak = 0
 
-    async def inc_taken(self) -> None:
-        async with self._lock:
-            self.taken += 1
-            self._streak = 0
+    def inc_ratelimited(self) -> None:
+        self.ratelimited += 1
 
-    async def inc_ratelimited(self) -> None:
-        async with self._lock:
-            self.ratelimited += 1
+    def inc_circuit_open(self) -> None:
+        self.circuit_opens += 1
 
-    async def inc_circuit_open(self) -> None:
-        async with self._lock:
-            self.circuit_opens += 1
+    def set_rps(self, value: float) -> None:
+        self.rps = value
+        if value > self.peak_rps:
+            self.peak_rps = value
 
-    async def set_rps(self, value: float) -> None:
-        async with self._lock:
-            self.rps = value
-            if value > self.peak_rps:
-                self.peak_rps = value
+    def set_checks_rps(self, value: float) -> None:
+        self.checks_rps = value
 
-    async def set_checks_rps(self, value: float) -> None:
-        async with self._lock:
-            self.checks_rps = value
-
-    async def snapshot(self) -> dict:
-        async with self._lock:
-            return {
-                "requests": self.requests,
-                "works": self.works,
-                "taken": self.taken,
-                "ratelimited": self.ratelimited,
-                "circuit_opens": self.circuit_opens,
-                "rps": self.rps,
-                "checks_rps": self.checks_rps,
-                "peak_rps": self.peak_rps,
-                "best_streak": self.best_streak,
-            }
+    def snapshot(self) -> dict:
+        return {
+            "requests": self.requests,
+            "works": self.works,
+            "taken": self.taken,
+            "ratelimited": self.ratelimited,
+            "circuit_opens": self.circuit_opens,
+            "rps": self.rps,
+            "checks_rps": self.checks_rps,
+            "peak_rps": self.peak_rps,
+            "best_streak": self.best_streak,
+        }

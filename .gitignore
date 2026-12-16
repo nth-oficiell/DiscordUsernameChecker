@@ -3,9 +3,12 @@ __pycache__/
 *.pyc
 .DS_Store
 data/config.json
+data/config.json.bak
+data/config.json.tmp
 data/proxies.txt
 data/names_to_check.txt
 results/hits.txt
+results/unchecked.txt
 logs/
 old/
 newreadme.md

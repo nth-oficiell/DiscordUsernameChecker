@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.1 – terminal UI."""
+"""CloudChecker v3.2 – terminal UI."""
 
 from __future__ import annotations
 
@@ -136,10 +136,12 @@ def live_card(
     paused: bool = False,
     recent: list[str] | None = None,
     feed: list[str] | None = None,
+    proxyless: bool = False,
 ) -> Panel:
     """Build the live display panel for the checker runner."""
 
     pct = done / max(total, 1) * 100
+    proxy_text = "proxyless" if proxyless else f"{proxy_alive} alive"
 
     inner = Table(box=None, show_header=False, padding=(0, 1), expand=True)
     inner.add_column(style=C.MUTED, width=14, no_wrap=True)
@@ -172,11 +174,11 @@ def live_card(
     if circuit_opens > 0 or paused:
         inner.add_row(
             f"[{C.WARNING}]Circuit breaks[/]", f"[{C.WARNING}]{circuit_opens}[/]",
-            "Proxies", f"{proxy_alive} alive",
+            "Proxies", proxy_text,
         )
     else:
         inner.add_row(
-            "Proxies", f"{proxy_alive} alive",
+            "Proxies", proxy_text,
             "Workers", "active",
         )
 
@@ -194,7 +196,7 @@ def live_card(
     if paused:
         content.add_section()
         content.add_row(Text(
-            f"⏸ Circuit breaker active — all workers paused briefly to protect the proxy.",
+            "⏸ Circuit breaker active — all workers paused briefly to protect the proxy.",
             style=C.WARNING,
         ))
 
@@ -210,7 +212,7 @@ def live_card(
         feed_str = "  ".join(feed[-8:])
         content.add_row(Text.from_markup(feed_str))
 
-    status = f"⌛ rate-limited" if (ratelimited > 0 and done == 0) else f"{done}/{total} ({pct:.0f}%)"
+    status = "⌛ rate-limited" if (ratelimited > 0 and done == 0) else f"{done}/{total} ({pct:.0f}%)"
     return Panel(
         content,
         title=f"[{C.PRIMARY}]CloudChecker[/] · {status} · [dim]{elapsed:.0f}s[/]",
@@ -234,6 +236,7 @@ def final_summary(
     elapsed: float,
     peak_rps: float = 0.0,
     best_streak: int = 0,
+    unchecked: int = 0,
 ) -> None:
     """Print the final results card."""
     console.print()
@@ -245,6 +248,8 @@ def final_summary(
     t.add_column(style="white")
     t.add_row("Available", f"[{C.SUCCESS} bold]{works}[/]")
     t.add_row("Taken", f"[{C.DANGER} bold]{taken}[/]")
+    if unchecked > 0:
+        t.add_row("Unchecked", f"[{C.WARNING} bold]{unchecked}[/]")
     t.add_row("Requests", str(requests))
     if ratelimited > 0:
         t.add_row("Rate limited", f"[{C.WARNING}]{ratelimited}[/]")
@@ -258,6 +263,8 @@ def final_summary(
         t.add_row("Best streak", f"[{C.SUCCESS}]{best_streak}[/] hits")
     if works > 0:
         t.add_row("Saved to", "results/hits.txt")
+    if unchecked > 0:
+        t.add_row("Unchecked list", "results/unchecked.txt")
 
     console.print(Panel(
         t,
