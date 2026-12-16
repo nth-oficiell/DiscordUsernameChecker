@@ -24,19 +24,11 @@ RESULTS_DIR = PROJECT_ROOT / "results"
 # Constants
 # ---------------------------------------------------------------------------
 
-VERSION = "3.3.0"
+VERSION = "3.3.1"
 ENDPOINT = "https://discord.com/api/v9/unique-username/username-attempt-unauthed"
 USERNAME_CHARS = string.ascii_lowercase + string.digits + "_" + "."
 MAX_CONCURRENCY = 2000  # hard cap — beyond this asyncio/aiohttp stalls
 DEFAULT_WEBHOOK_MESSAGE = "**<name>** available | <t:time:R>"
-
-# Neutral HTTPS endpoint used to test proxies before a run.
-# It is not Discord, so validation does not spend Discord rate limits.
-# Any lightweight URL returning HTTP 2xx/3xx works (e.g. gstatic.com/generate_204).
-PROXY_CHECK_URL = "https://cp.cloudflare.com/generate_204"
-PROXY_CHECK_TIMEOUT = 5.0
-PROXY_CHECK_CONCURRENCY = 250
-
 
 # ---------------------------------------------------------------------------
 # Colour palette (Rich hex codes)

@@ -7,15 +7,7 @@ import asyncio
 import random
 import re
 import time
-from typing import Callable, Iterable
-
-import aiohttp
-
-from config import (
-    PROXY_CHECK_CONCURRENCY,
-    PROXY_CHECK_TIMEOUT,
-    PROXY_CHECK_URL,
-)
+from typing import Iterable
 
 # Proxy URL: optional scheme + optional credentials + host + port.
 #   "1.2.3.4:8080", "http://1.2.3.4:8080", "user:pass@host.com:3128" ✓
@@ -80,64 +72,6 @@ def format_proxy(raw: str | None) -> str | None:
     if not entry:
         return None
     return _with_scheme(entry)
-
-
-async def filter_working_proxies(
-    proxies: Iterable[str | None],
-    *,
-    timeout: float = PROXY_CHECK_TIMEOUT,
-    concurrency: int = PROXY_CHECK_CONCURRENCY,
-    check_url: str = PROXY_CHECK_URL,
-    on_done: Callable[[int, int], None] | None = None,
-) -> tuple[list[str], int]:
-    """Test proxies and return ``(working, total)``.
-
-    Each proxy receives one GET to *check_url* through the proxy. The default
-    target is Cloudflare's ``generate_204``, not Discord. Because the request
-    is HTTPS, CONNECT and TLS support are checked too — the same things
-    Discord requests need. A proxy works when it returns HTTP 2xx/3xx.
-    """
-    pool = clean_proxies(proxies)
-    total = len(pool)
-    if total == 0:
-        return [], 0
-
-    results = [False] * total
-    sem = asyncio.Semaphore(max(1, concurrency))
-    done = 0
-    connector = aiohttp.TCPConnector(limit=max(1, concurrency))
-    client_timeout = aiohttp.ClientTimeout(
-        total=max(0.5, timeout),
-        sock_connect=max(0.5, min(timeout, 5.0)),
-    )
-
-    async with aiohttp.ClientSession(
-        connector=connector,
-        timeout=client_timeout,
-        trust_env=False,
-    ) as session:
-        async def _test(index: int, raw: str) -> None:
-            nonlocal done
-            proxy = _with_scheme(raw)
-            good = False
-            try:
-                async with sem:
-                    async with session.get(check_url, proxy=proxy, allow_redirects=False) as resp:
-                        good = 200 <= resp.status < 400
-            except Exception:
-                good = False
-            results[index] = good
-            done += 1
-            if on_done is not None:
-                try:
-                    on_done(done, total)
-                except Exception:
-                    pass
-
-        await asyncio.gather(*(_test(i, p) for i, p in enumerate(pool)))
-
-    working = [p for p, good in zip(pool, results) if good]
-    return working, total
 
 
 class ProxyManager:
@@ -403,26 +337,3 @@ class ProxyManager:
         except (TypeError, ValueError):
             seconds = 3.0
         self._cooldowns[proxy] = time.monotonic() + seconds
-
-    # ── Validation (for testing proxies) ──
-
-    async def validate(
-        self,
-        timeout: float = PROXY_CHECK_TIMEOUT,
-        concurrency: int = PROXY_CHECK_CONCURRENCY,
-        sample: int | None = None,
-        check_url: str = PROXY_CHECK_URL,
-    ) -> tuple[int, int]:
-        """Test proxies concurrently. Returns (working, total)."""
-        if self._proxyless:
-            return 0, 0
-        pool = list(self._proxies)
-        if sample is not None:
-            pool = random.sample(pool, min(max(sample, 0), len(pool)))
-        working, total = await filter_working_proxies(
-            pool,
-            timeout=timeout,
-            concurrency=concurrency,
-            check_url=check_url,
-        )
-        return len(working), total
