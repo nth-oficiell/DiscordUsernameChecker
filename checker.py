@@ -67,6 +67,38 @@ from wizard import setup_wizard
 
 
 # ---------------------------------------------------------------------------
+# Event loop helpers
+# ---------------------------------------------------------------------------
+
+async def _run_with_error_filter(coro):
+    """Run *coro* and hide noisy Windows socket-reset callback errors.
+
+    On Windows, asyncio's proactor loop prints a traceback from
+    ``_call_connection_lost`` when a proxy resets a closed socket
+    (WinError 10054). The request already failed and is retried, so the
+    traceback is only noise. Other callback errors still print normally.
+    """
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def _handler(loop, context):
+        exc = context.get("exception")
+        message = str(context.get("message", ""))
+        if (
+            isinstance(exc, (ConnectionResetError, ConnectionAbortedError))
+            and "_call_connection_lost" in message
+        ):
+            return
+        if previous is not None:
+            previous(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+    return await coro
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -401,9 +433,9 @@ def main() -> None:
             )
             console.print(f"[{C.MUTED}]Skipping wizard – {len(proxies)} proxies, {len(usernames)} usernames[/]")
         else:
-            run_config = asyncio.run(setup_wizard(config, settings))
+            run_config = asyncio.run(_run_with_error_filter(setup_wizard(config, settings)))
 
-        asyncio.run(_run_checker(run_config, settings))
+        asyncio.run(_run_with_error_filter(_run_checker(run_config, settings)))
     except (EOFError, KeyboardInterrupt):
         console.print(f"\n[{C.WARNING}]Aborted.[/]")
         sys.exit(0)
