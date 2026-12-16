@@ -4,7 +4,7 @@
   <img src="https://img.shields.io/badge/version-3.3.0-0A84FF?style=for-the-badge" />
   <img src="https://img.shields.io/badge/python-3.9%2B-30D158?style=for-the-badge" />
   <img src="https://img.shields.io/badge/async-aiohttp-FF9F0A?style=for-the-badge" />
-  <img src="https://hits.sh/github.com/Cloudzik1337/DiscordUsernameChecker.svg?style=for-the-badge&label=views&color=98989D" />
+  <img src="https://hits.sh/github.com/nth-oficiell/DiscordUsernameChecker.svg?style=for-the-badge&label=views&color=98989D" />
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@ Install **Python 3.9+** — [python.org/downloads](https://python.org/downloads)
 
 **One command (macOS / Linux):**
 ```bash
-git clone https://github.com/Cloudzik1337/DiscordUsernameChecker.git
+git clone https://github.com/nth-oficiell/DiscordUsernameChecker.git
 cd DiscordUsernameChecker
 ./run.sh
 ```
@@ -71,7 +71,7 @@ cd DiscordUsernameChecker
 
 **Manual setup (all systems):**
 ```bash
-git clone https://github.com/Cloudzik1337/DiscordUsernameChecker.git
+git clone https://github.com/nth-oficiell/DiscordUsernameChecker.git
 cd DiscordUsernameChecker
 
 python3 -m venv .venv          # macOS / Linux
