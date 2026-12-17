@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.3 – Checker engine, circuit breaker, error aggregation, webhook."""
+"""NTH Checker v3.3 – Checker engine, circuit breaker, error aggregation, webhook."""
 
 from __future__ import annotations
 
@@ -475,7 +475,7 @@ class WebhookSender:
     async def _send(self, message: str) -> bool:
         payload = {
             "content": message,
-            "username": "CloudChecker",
+            "username": "NTH Checker",
             "avatar_url": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/95/Burning_Yellow_Sunset.jpg/1280px-Burning_Yellow_Sunset.jpg",
         }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.3 – Setup wizard and proxy scraper."""
+"""NTH Checker v3.3 – Setup wizard and proxy scraper."""
 
 from __future__ import annotations
 
