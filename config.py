@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.3 – Configuration, constants, helpers, and data models."""
+"""NTH Checker v3.3 – Configuration, constants, helpers, and data models."""
 
 from __future__ import annotations
 

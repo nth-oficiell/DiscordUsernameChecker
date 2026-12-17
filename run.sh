@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CloudChecker launcher: creates .venv and installs dependencies on first run.
+# NTH Checker launcher: creates .venv and installs dependencies on first run.
 set -euo pipefail
 
 cd "$(dirname "$0")"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CloudChecker v3.3 – Discord username availability checker.
+"""NTH Checker v3.3 – Discord username availability checker.
 
 Async engine, circuit-breaker for rotating proxies.
 """
@@ -104,7 +104,7 @@ async def _run_with_error_filter(coro):
 
 def parse_args() -> AppSettings:
     parser = argparse.ArgumentParser(
-        description="CloudChecker – Discord username availability checker",
+        description="NTH Checker – Discord username availability checker",
     )
     parser.add_argument(
         "-d", "--debug",
@@ -119,7 +119,7 @@ def parse_args() -> AppSettings:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"CloudChecker v{VERSION}",
+        version=f"NTH Checker v{VERSION}",
     )
     args = parser.parse_args()
     return AppSettings(debug=args.debug, no_wizard=args.no_wizard)

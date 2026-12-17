@@ -1,4 +1,4 @@
-# ☁️ CloudChecker v3.3.2
+# ⚡ NTH Checker v3.3.2
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-3.3.2-0A84FF?style=for-the-badge" />
@@ -9,20 +9,21 @@
 
 <p align="center">
   <b>Tokenless Discord username availability checker. Async. Fast. Beautiful.</b><br>
-  <sub><a href="https://guns.lol/cloudzik1337">guns.lol/cloudzik1337</a></sub>
+  <sub><a href="https://github.com/nth-oficiell/DiscordUsernameChecker">github.com/nth-oficiell/DiscordUsernameChecker</a></sub>
 </p>
 
 ---
 
 ## ✨ What is this?
 
-CloudChecker checks Discord username availability through Discord's public username-attempt endpoint. It uses async I/O (`aiohttp`), a health-aware proxy pool, and a `rich`-powered terminal UI. **No Discord token is needed.**
+NTH Checker checks Discord username availability through Discord's public username-attempt endpoint. It uses async I/O (`aiohttp`), a health-aware proxy pool, and a `rich`-powered terminal UI. **No Discord token is needed.**
 
 ---
 
 ## 🆕 What changed in 3.3
 
 **3.3.2**
+- The tool is renamed to NTH Checker (banner, version output, webhook name, docs).
 - On Windows, asyncio no longer prints `ConnectionResetError` tracebacks when a proxy closes a connection. The request is still retried as usual.
 
 **3.3.1**
@@ -98,7 +99,7 @@ This reuses the saved settings and the last proxy and username files. Add `-d` /
 ## 🖥️ Live Dashboard
 
 ```
-┌─ CloudChecker · 1247/5000 (25%) · 18s ────────────────────────────┐
+┌─ NTH Checker · 1247/5000 (25%) · 18s ─────────────────────────────┐
 │                                                                    │
 │  Available   4          Taken        1243                          │
 │  Req/s       823         Requests     9641                         │
@@ -186,7 +187,8 @@ Automated checking may conflict with Discord's Terms of Service. Use this tool a
 
 ## 🙏 Credits
 
-- **Author** — [cloudzik1337](https://guns.lol/cloudzik1337)
+- **NTH Checker** — [nth-oficiell](https://github.com/nth-oficiell)
+- **Original CloudChecker author** — [cloudzik1337](https://guns.lol/cloudzik1337)
 - **Original** — `old/v1_threaded/old.py`
 
 <sub>made with DeepSeek · polished in v3.2, v3.3, v3.3.1 and v3.3.2</sub>
