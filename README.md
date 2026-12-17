@@ -24,6 +24,7 @@ NTH Checker checks Discord username availability through Discord's public userna
 
 **3.3.2**
 - The tool is renamed to NTH Checker (banner, version output, webhook name, docs).
+- `run.bat` downloads missing files from GitHub, then starts the checker. If all files are already there, it starts right away.
 - On Windows, asyncio no longer prints `ConnectionResetError` tracebacks when a proxy closes a connection. The request is still retried as usual.
 
 **3.3.1**
@@ -71,6 +72,9 @@ cd DiscordUsernameChecker
 ./run.sh
 ```
 `run.sh` creates `.venv`, installs `requirements.txt` on first run, and starts the wizard.
+
+**One click on Windows:**
+Double-click `run.bat` (or put it alone in a folder and double-click it). It downloads the missing files from GitHub, creates `.venv`, installs `requirements.txt` on first run, and starts the wizard. If all files are already there, it starts right away.
 
 **Manual setup (all systems):**
 ```bash
@@ -173,7 +177,8 @@ wizard.py          interactive setup, proxy scraper
 proxy.py           proxy pool: health, latency, rotation, scoring
 engine.py          HTTP checker, circuit breaker, webhook
 ui.py              rich-powered live dashboard
-run.sh             launcher (creates .venv, installs requirements)
+run.sh             Linux/macOS launcher (creates .venv, installs requirements)
+run.bat            Windows launcher (downloads missing files, creates .venv, starts)
 requirements.txt   runtime dependencies
 ```
 
